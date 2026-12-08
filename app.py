@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import re
-import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -14,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
-from flask import Flask, Response, abort, redirect, render_template_string, request, send_file, url_for
+from flask import Flask, Response, abort, render_template_string, request, send_file, url_for
 
 APP_TITLE = "Smart File & Document Cleaner"
 APP_SUBTITLE = (
@@ -197,14 +195,17 @@ def _map_to_canonical_row(
         "notes": ["notes", "note", "comment", "comments", "remarks", "details"],
     }
 
-    normalized_keys = {_clean_header(k, i): v for i, k in enumerate(raw_dict.keys())}
+    normalized_keys: Dict[str, Any] = {}
+    for col_idx, (raw_key, raw_val) in enumerate(raw_dict.items()):
+        clean_k = _clean_header(raw_key, col_idx)
+        normalized_keys[clean_k] = raw_val
 
     for target_col, aliases in alias_map.items():
         for alias in aliases:
             if alias in normalized_keys:
-                val = normalized_keys[alias]
-                if val is not None and str(val).strip() != "" and str(val).strip().lower() != "nan":
-                    row[target_col] = scrub_text(str(val).strip())
+                matched_val = normalized_keys[alias]
+                if matched_val is not None and str(matched_val).strip() != "" and str(matched_val).strip().lower() != "nan":
+                    row[target_col] = scrub_text(str(matched_val).strip())
                     break
 
     if not row["contact_value"]:
@@ -390,7 +391,7 @@ def load_and_extract_inputs(
                 for r_idx, series in df.iterrows():
                     if _is_cancelled(cancel_flag):
                         break
-                    row_dict = {str(k): ("" if pd.isna(v) else v) for k, v in series.items()}
+                    row_dict = {str(col_name): ("" if pd.isna(cell_val) else cell_val) for col_name, cell_val in series.items()}
                     extracted_rows.append(
                         _map_to_canonical_row(row_dict, original_name, f"row_{int(r_idx) + 2}")
                     )
@@ -420,7 +421,7 @@ def load_and_extract_inputs(
                     for r_idx, series in df.iterrows():
                         if _is_cancelled(cancel_flag):
                             break
-                        row_dict = {str(k): ("" if pd.isna(v) else v) for k, v in series.items()}
+                        row_dict = {str(col_name): ("" if pd.isna(cell_val) else cell_val) for col_name, cell_val in series.items()}
                         extracted_rows.append(
                             _map_to_canonical_row(
                                 row_dict,
@@ -492,8 +493,8 @@ def load_and_extract_inputs(
 def normalize_row(row: Dict[str, Any]) -> Dict[str, Any]:
     cleaned: Dict[str, Any] = {}
     for col in OUTPUT_COLUMNS:
-        val = row.get(col, "")
-        text = "" if val is None else str(val)
+        raw_val = row.get(col, "")
+        text = "" if raw_val is None else str(raw_val)
         text = re.sub(r"\s+", " ", text).strip()
         cleaned[col] = scrub_text(text)
 
@@ -628,9 +629,9 @@ def write_batch_outputs(
     if clean_df.empty:
         clean_df = pd.DataFrame(columns=OUTPUT_COLUMNS)
     else:
-        for c in OUTPUT_COLUMNS:
-            if c not in clean_df.columns:
-                clean_df[c] = ""
+        for col_name in OUTPUT_COLUMNS:
+            if col_name not in clean_df.columns:
+                clean_df[col_name] = ""
         clean_df = clean_df[OUTPUT_COLUMNS]
 
     problem_cols = OUTPUT_COLUMNS + ["Why It Was Flagged"]
@@ -638,9 +639,9 @@ def write_batch_outputs(
     if problem_df.empty:
         problem_df = pd.DataFrame(columns=problem_cols)
     else:
-        for c in problem_cols:
-            if c not in problem_df.columns:
-                problem_df[c] = ""
+        for col_name in problem_cols:
+            if col_name not in problem_df.columns:
+                problem_df[col_name] = ""
         problem_df = problem_df[problem_cols]
 
     summary_rows = [
@@ -651,7 +652,7 @@ def write_batch_outputs(
         {"Metric": "Needs Checking", "Value": artifacts.problem_count},
         {"Metric": "Stopped Early", "Value": "Yes" if artifacts.stopped_early else "No"},
     ]
-    for reason, cnt in sorted(artifacts.reason_counts.items(), key=lambda x: (-x[1], x[0])):
+    for reason, cnt in sorted(artifacts.reason_counts.items(), key=lambda pair: (-pair[1], pair[0])):
         summary_rows.append({"Metric": f"Flag: {scrub_text(reason)}", "Value": cnt})
     summary_df = pd.DataFrame(summary_rows)
 
@@ -684,11 +685,11 @@ def write_batch_outputs(
 
     if create_summary_report:
         top_reasons_lines = [
-            f"  - {scrub_text(r)}: {c}"
-            for r, c in sorted(artifacts.reason_counts.items(), key=lambda x: (-x[1], x[0]))
+            f"  - {scrub_text(reason)}: {count}"
+            for reason, count in sorted(artifacts.reason_counts.items(), key=lambda pair: (-pair[1], pair[0]))
         ] or ["  - None recorded"]
 
-        routing_lines = [f"  - {scrub_text(n)}" for n in artifacts.routing_notes] or [
+        routing_lines = [f"  - {scrub_text(note)}" for note in artifacts.routing_notes] or [
             "  - Clean & Ready items saved to clean spreadsheet; Needs Checking held for review."
         ]
 
@@ -809,11 +810,11 @@ def run_full_pipeline(
         progress_callback(2, PROGRESS_STEPS[1][1])
 
     normalized_rows: List[Dict[str, Any]] = []
-    for r in extracted_rows:
+    for item_row in extracted_rows:
         if _is_cancelled(cancel_flag):
             artifacts.stopped_early = True
             break
-        normalized_rows.append(normalize_row(r))
+        normalized_rows.append(normalize_row(item_row))
 
     log_stage("Stages C-D", f"Organized and formatted {len(normalized_rows)} item(s) without inventing data.")
 
@@ -890,10 +891,6 @@ def run_full_pipeline(
     BATCH_STORE[batch_id] = artifacts
     return artifacts
 
-
-# ---------------------------------------------------------------------------
-# Lightweight Mobile-First Flask UI (Plain HTML over HTTP, Zero WebSocket UI)
-# ---------------------------------------------------------------------------
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
