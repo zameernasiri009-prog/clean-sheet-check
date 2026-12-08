@@ -1,12 +1,12 @@
 """
 app.py
 ------
-Flask application integrating:
+Flask web application integrating:
 - "Auto-Detect (Smart)" as the default analysis mode
-- analyzer_mixer.py for data cleaning, profiling, and blueprint generation
-- document_renderer.py for .pdf, .docx, .md, and .txt outputs
-- Persistent disk-backed batch metadata and artifacts across restarts
-- Download endpoints and UI controls for Clean PDF (.pdf), Clean Word (.docx),
+- analyzer_mixer.py for data normalization, entity extraction, and blueprint generation
+- document_renderer.py for styled .pdf, .docx, .md, and .txt outputs
+- Persistent disk-backed batch metadata and artifact registry across Render restarts
+- Download routes and UI controls for Clean PDF (.pdf), Clean Word (.docx),
   Clean Markdown (.md), Clean Plain Text (.txt), and Clean Excel (.xlsx).
 """
 from __future__ import annotations
@@ -733,6 +733,75 @@ def create_app() -> Flask:
         uploaded = request.files.get("file")
         cols: List[str] = []
         rows: List[Dict[str, Any]] = []
+        source_name = ""
+        raw_text_buf = pasted_text
+
+        if uploaded and uploaded.filename:
+            source_name = _safe_filename(uploaded.filename)
+            raw_bytes = uploaded.read()
+            UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            up_path = UPLOADS_DIR / f"{uuid.uuid4().hex[:8]}_{source_name}"
+            up_path.write_bytes(raw_bytes)
+            cols, rows = _parse_tabular_bytes(raw_bytes, source_name)
+            raw_text_buf = raw_bytes.decode("utf-8", errors="ignore")
+        elif pasted_text.strip():
+            source_name = "pasted_input.csv"
+            cols, rows = _parse_tabular_bytes(pasted_text.encode("utf-8"), source_name)
+
+        if not cols and not rows:
+            cols, rows = _parse_tabular_bytes(sample_csv.encode("utf-8"), "sample.csv")
+            source_name = "sample.csv"
+
+        rec = create_and_process_batch(
+            columns=cols,
+            rows=rows,
+            mode=mode,
+            title=title,
+            source_filename=source_name,
+            raw_text=raw_text_buf,
+        )
+        return render_template_string(
+            INDEX_HTML,
+            modes=AVAILABLE_MODES,
+            selected_mode=rec.mode,
+            report_title=rec.title,
+            sample_csv=pasted_text,
+            batch=rec.to_dict(),
+            recent_batches=list_recent_batches(limit=15),
+        )
+
+    @app.get("/download/<batch_id>/<fmt>")
+    def download_artifact(batch_id: str, fmt: str) -> Response:
+        fmt_norm = (fmt or "").lower().strip()
+        allowed = {"pdf", "docx", "md", "txt", "xlsx"}
+        if fmt_norm not in allowed:
+            abort(400)
+        rec = load_batch_metadata(batch_id)
+        if rec is None:
+            abort(404)
+        art_str = rec.artifacts.get(fmt_norm)
+        art_path = Path(art_str) if art_str else (OUTPUTS_DIR / rec.batch_id / f"{rec.batch_id}_clean.{fmt_norm}")
+        if not art_path.exists():
+            rec = build_all_batch_artifacts(rec)
+            art_path = Path(rec.artifacts[fmt_norm])
+        mime_map = {
+            "pdf": "application/pdf",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "md": "text/markdown; charset=utf-8",
+            "txt": "text/plain; charset=utf-8",
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }
+        download_name = f"{Path(rec.source_filename or rec.batch_id).stem}_clean.{fmt_norm}"
+        return send_file(
+            str(art_path),
+            mimetype=mime_map[fmt_norm],
+            as_attachment=True,
+            download_name=download_name,
+        )
+
+    return app
+
+
 app = create_app()
 
 if __name__ == "__main__":
