@@ -1345,3 +1345,9 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+import streamlit as st
+
+st.set_page_config(page_title="Test")
+st.title("App Is Rendering")
+st.write("If you see this, Streamlit UI works.")
